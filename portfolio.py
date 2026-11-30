@@ -8,12 +8,14 @@ Les seuils sont modifiables dans PARAMETRES. Aucune certification Article 9
 ou conformité réglementaire complète n'est produite par ce programme.
 Les données du classeur sont illustratives. Les rendements servent seulement
 à une comparaison rétrospective, jamais à la sélection des titres.
+Pour les contraintes de marché, voir python portfolio.py --help.
 """
 from pathlib import Path
 import argparse
 import json
 import warnings
 import re
+from time import monotonic
 
 import numpy as np
 import pandas as pd
@@ -73,6 +75,13 @@ PARAMETRES = {
     'accepted_sbti': ['validated 1.5', 'validated wb2'],        # Liste les statuts SBTi acceptés comme preuve de trajectoire validée : « validated 1.5 » pour une cible alignée sur 1,5 °C et « validated WB2 »
     'objective': 'esg',                                         # Maximise le score climatique moyen pondéré du portefeuille.
     'aum_eur_m': 500.,                                          # Montant détenu par le fonds, en millions d’euros, pour calculer les contributions et les transactions.
+    'max_turnover': None,                                      # Fraction de l'encours réallouée depuis Date 1.
+    'max_tracking_error': None,                                # Volatilité active annualisée en décimal.
+    'returns_history': None,                                   # CSV : date, puis une colonne par id (rendements décimaux).
+    'returns_per_year': 252,                                   # 252 pour des rendements quotidiens, 12 pour des mensuels.
+    'adv_file': None,                                          # CSV : id, adv_eur_m (volume quotidien moyen négocié en M€).
+    'max_adv_participation': None,                             # Fraction maximale du volume quotidien moyen.
+    'liquidity_days': 5,                                       # Nombre de séances disponibles pour le rééquilibrage.
     'time_limit': 120.,                                         # Accorde au solveur 120 secondes maximum pour l’optimisation.
     'mip_rel_gap': 1e-6,                                        # Fixe la tolérance relative d’optimalité
 }
@@ -88,7 +97,7 @@ PROJECTION = {
     'reference_year': None,  # None : années relatives à Date 2 ; sinon année confirmée du fichier.
     'past_years': 5,
     'future_years': 5,
-    'past_revenue_growth': 0.02,  # Hypothèse, pas une croissance historique observée.
+    'past_revenue_growth': 0.03,  # Hypothèse, pas une croissance historique observée.
     'scenarios': {
         'Tendance prolongée': {'emissions_shift': 0.0, 'revenue_growth': 0.03},
         'Décarbonation ralentie': {'emissions_shift': 0.02, 'revenue_growth': 0.03},
@@ -148,10 +157,33 @@ def validate_parameters(p):
     if p['aum_eur_m'] <= 0:
         raise ValueError('Encours invalide.')
 
+    for key in ['max_turnover', 'max_adv_participation']:
+        value = p.get(key)
+        if value is not None and (not np.isfinite(value) or not 0 <= value <= 1):
+            raise ValueError(f'{key} doit être entre 0 et 1.')
+    tracking_cap = p.get('max_tracking_error')
+    if tracking_cap is not None:
+        if not np.isfinite(tracking_cap) or tracking_cap < 0:
+            raise ValueError('max_tracking_error doit être positif ou nul.')
+        if not p.get('returns_history'):
+            raise ValueError('Fournir returns_history pour limiter la tracking error.')
+    for key in ['returns_per_year', 'liquidity_days']:
+        value = p.get(key, PARAMETRES[key])
+        if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+            raise ValueError(f'{key} doit être un entier strictement positif.')
+
 
 if __name__ == '__main__':
-    p = PARAMETRES.copy()
-if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Optimise le portefeuille GreenInvestment.')
+    parser.add_argument('--max-turnover', type=float, help='Plafond de turnover depuis Date 1, en décimal.')
+    parser.add_argument('--max-tracking-error', type=float, help='Plafond de tracking error annualisée, en décimal.')
+    parser.add_argument('--returns-history', help='CSV : date au format AAAA-MM-JJ, puis une colonne par id. Rendements décimaux à fréquence régulière, dans une même devise.')
+    parser.add_argument('--returns-per-year', type=int, help='Nombre de périodes par an. Par défaut : 252.')
+    parser.add_argument('--adv-file', help='CSV : id, adv_eur_m (volume quotidien moyen négocié en millions d’euros).')
+    parser.add_argument('--max-adv-participation', type=float, help='Fraction maximale du volume quotidien moyen négocié par séance, en décimal.')
+    parser.add_argument('--liquidity-days', type=int, help='Nombre de séances pour rééquilibrer. Par défaut : 5.')
+    parser.set_defaults(**PARAMETRES)
+    p = vars(parser.parse_args())
     validate_parameters(p)
 
 
@@ -269,6 +301,15 @@ def load_data(universe_path, date1_path, p):
     initial['weight_date1'] = normalize_weights(initial['weight_pct'], 'Date 1')
     df = df.merge(initial[['id', 'weight_date1']], on='id', how='left', validate='one_to_one')
     df['weight_date1'] = df['weight_date1'].fillna(0.)
+
+    if p.get('adv_file'):
+        adv = pd.read_csv(p['adv_file'], dtype={'id': 'string'})
+        if not {'id', 'adv_eur_m'} <= set(adv):
+            raise ValueError('Colonnes requises pour la liquidité : id, adv_eur_m.')
+        check_ids(adv, 'Volumes de marché')
+        df = df.drop(columns='adv_eur_m', errors='ignore').merge(
+            adv[['id', 'adv_eur_m']], on='id', how='left', validate='one_to_one'
+        )
 
     return df
 
@@ -897,6 +938,42 @@ if __name__ == '__main__':
 
 #%% 
 
+def tracking_error_matrix(d, p):
+    """Transforme les poids actifs en rendements centrés et annualisés."""
+    history = pd.read_csv(p['returns_history'])
+    if 'date' not in history or len(history) < 2:
+        raise ValueError('Historique : colonne date et au moins deux observations requises.')
+    dates = pd.to_datetime(history['date'], format='%Y-%m-%d', errors='raise')
+    if dates.isna().any() or dates.duplicated().any():
+        raise ValueError('Historique : dates manquantes ou en double.')
+    missing = d.loc[~d['id'].isin(history.columns), 'id']
+    if not missing.empty:
+        raise ValueError('Historique : rendements absents pour ' + ', '.join(missing))
+    returns = history[d['id'].tolist()].to_numpy(dtype=float, na_value=np.nan)
+    if not np.isfinite(returns).all() or (returns < -1).any():
+        raise ValueError('Historique : rendements décimaux manquants ou invalides.')
+    periods = p.get('returns_per_year', PARAMETRES['returns_per_year'])
+    return pd.DataFrame(
+        (returns - returns.mean(axis=0)) * np.sqrt(periods / (len(returns) - 1)),
+        columns=d['id']
+    )
+
+
+def liquidity_capacity(d, p):
+    """Calcule le poids négociable par titre pendant le rééquilibrage."""
+    if 'adv_eur_m' not in d:
+        raise ValueError('Fournir adv_file ou une colonne adv_eur_m pour limiter la liquidité.')
+    adv = pd.to_numeric(d['adv_eur_m'], errors='raise')
+    if not np.isfinite(adv.dropna()).all() or adv.lt(0).any():
+        raise ValueError('adv_eur_m doit être positif ou nul et fini.')
+    missing_held = adv.isna() & d['weight_date1'].gt(0)
+    if missing_held.any():
+        raise ValueError('Volume négocié absent pour les titres détenus : '
+                         + ', '.join(d.loc[missing_held, 'id']))
+    days = p.get('liquidity_days', PARAMETRES['liquidity_days'])
+    return adv.fillna(0) * (p['max_adv_participation'] * days / p['aum_eur_m'])
+
+
 def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongée'):
 
     validate_parameters(p)
@@ -905,6 +982,14 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
     # On conserve uniquement les entreprises admissibles
     a = d.loc[d.admissible].copy().reset_index(drop=True)
     n = len(a)
+    turnover_cap = p.get('max_turnover')
+    tracking_cap = p.get('max_tracking_error')
+    liquidity_active = p.get('max_adv_participation') is not None
+    if turnover_cap is not None or liquidity_active:
+        forced_sales = d.loc[~d.admissible, 'weight_date1']
+    if turnover_cap is not None and forced_sales.sum() > turnover_cap + 1e-7:
+        raise ValueError(f'Les ventes imposées par les exclusions représentent '
+                         f'{forced_sales.sum():.2%}, au-dessus du plafond de turnover.')
 
     # On vérifie que le nombre de candidats est suffisant pour le nombre de positions souhaité. Si ce n’est pas le cas, on lève une exception.
     if n < p['n_positions']:
@@ -913,16 +998,32 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
     # Recense les secteurs et régions disponibles
     groups = [(col, value) for col in ['sector', 'region'] for value in sorted(a[col].unique())]
     # Il s'agit de la taille du problème d'optimisation : 2*n variables pour les poids et les sélections binaires, 
-    # plus une variable binaire pour chaque groupe de diversification.
-    # On construit donc un vecteur x contenant les poids w, les sélections binaires z et les présences de groupes y.
-    size = 2*n + len(groups)
+    # plus une variable binaire par groupe et une variable continue par vente éventuelle.
+    sale_positions = np.flatnonzero(a['weight_date1'].gt(0)) if turnover_cap is not None else np.empty(0, dtype=int)
+    sale_variables = 2*n + len(groups) + np.arange(len(sale_positions))
+    size = 2*n + len(groups) + len(sale_positions)
     # Impose les bornes inférieures et supérieures pour les variables d'optimisation :
     # Toutes les variables ont une borne inférieure de zéro.
     # Les n premières, correspondant aux poids, ont pour maximum max_weight
     lower = np.zeros(size); upper = np.ones(size)
     upper[:n] = p['max_weight']
+    if liquidity_active:
+        trade_capacity = liquidity_capacity(d, p)
+        blocked_exits = forced_sales > trade_capacity.loc[~d.admissible] + 1e-7
+        if blocked_exits.any():
+            blocked_ids = d.loc[~d.admissible, 'id'][blocked_exits]
+            raise ValueError('Liquidité insuffisante pour les ventes imposées : ' + ', '.join(blocked_ids))
+        capacity = a['id'].map(trade_capacity.set_axis(d['id'])).to_numpy()
+        initial = a['weight_date1'].to_numpy()
+        lower[:n] = np.maximum(0, initial - capacity)
+        upper[:n] = np.minimum(upper[:n], initial + capacity)
+        impossible = lower[:n] > upper[:n]
+        if impossible.any():
+            raise ValueError('Poids maximum inaccessible dans le délai de liquidité : '
+                             + ', '.join(a.loc[impossible, 'id']))
     # Ici on indique au solveur quelles sont les variables qui doivent être entières ou continues. 
-    integrality = np.r_[np.zeros(n), np.ones(n+len(groups))]
+    integrality = np.zeros(size, dtype=int)
+    integrality[n:2*n + len(groups)] = 1
     rows, lbs, ubs = [], [], []
 
     # Dorénavant, on définit une fonction add qui permet d'ajouter des contraintes linéaires au problème d'optimisation.
@@ -936,6 +1037,12 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
 
     # On impose que la somme des poids soit égale à 1
     add(wi, 1, 1, 1)
+
+    if turnover_cap is not None:
+        # Pour deux portefeuilles entièrement investis, le turnover est la somme des ventes.
+        for i, sale in zip(sale_positions, sale_variables):
+            add([i, sale], [1, 1], lo=a.at[i, 'weight_date1'])
+        add(sale_variables, 1, hi=turnover_cap - forced_sales.sum())
 
     # On impose que le nombre de positions sélectionnées soit exactement n_positions.
     add(zi, 1, p['n_positions'], p['n_positions'])
@@ -1075,15 +1182,36 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
     # On définit maintenant le score à maximiser
     # Le solveur milp minimise une fonction. On lui donne donc les scores avec un signe négatif pour qu’il maximise le score total du portefeuille.
     objective = np.zeros(size); objective[:n] = -a['objective_score']
-    res = milp(objective, integrality=integrality, bounds=Bounds(lower, upper),
-               constraints=LinearConstraint(np.array(rows), lbs, ubs),
-               options={'time_limit': p['time_limit'], 'mip_rel_gap': p['mip_rel_gap']})
+    if tracking_cap is not None:
+        tracking = tracking_error_matrix(d, p)
+        benchmark = tracking.to_numpy() @ d['benchmark_weight'].to_numpy()
+        exposures = tracking[a['id'].tolist()].to_numpy()
 
-    
-    if res.status != 0:
-        raise RuntimeError(f'Optimisation non certifiée (statut {res.status}) : {res.message}. '
-                           'Aucun portefeuille validé. Consulter diagnostic_candidats.csv ; '
-                           'ne modifier les seuils qu’après justification.')
+    deadline = monotonic() + p['time_limit']
+    while True:
+        remaining_time = deadline - monotonic()
+        if remaining_time <= 0:
+            raise RuntimeError('Temps solveur épuisé avant validation du portefeuille.')
+        res = milp(objective, integrality=integrality, bounds=Bounds(lower, upper),
+                   constraints=LinearConstraint(np.array(rows), lbs, ubs),
+                   options={'time_limit': remaining_time, 'mip_rel_gap': p['mip_rel_gap']})
+        if res.status != 0:
+            raise RuntimeError(f'Optimisation non certifiée (statut {res.status}) : {res.message}. '
+                               'Consulter diagnostic_candidats.csv et les limites configurées.')
+        if tracking_cap is None:
+            break
+        active = exposures @ res.x[:n] - benchmark
+        tracking_error = np.linalg.norm(active)
+        if tracking_error <= tracking_cap + 1e-7:
+            break
+        # Toute solution de norme <= plafond vérifie sa projection sur cette direction.
+        direction = active / tracking_error
+        coefficients = direction @ exposures
+        rhs = tracking_cap + direction @ benchmark
+        scale = np.max(np.abs(coefficients))
+        if scale == 0:
+            raise RuntimeError('Tracking error incompressible au-dessus du plafond.')
+        add(wi, coefficients / scale, hi=rhs / scale)
 
     
     weights = pd.Series(res.x[:n], index=a.id)
@@ -1188,6 +1316,20 @@ def audit_constraints(
         0,
         0
     )
+
+    turnover_cap = p.get('max_turnover')
+    liquidity_active = p.get('max_adv_participation') is not None
+    if turnover_cap is not None or liquidity_active:
+        trades = (w - d['weight_date1']).abs()
+    if turnover_cap is not None:
+        check('Turnover depuis Date 1', trades.sum() / 2, hi=turnover_cap)
+    if p.get('max_tracking_error') is not None:
+        tracking = tracking_error_matrix(d, p).to_numpy()
+        active_weights = (w - d['benchmark_weight']).to_numpy()
+        check('Tracking error annualisée', np.linalg.norm(tracking @ active_weights), hi=p['max_tracking_error'])
+    if liquidity_active:
+        excess = trades - liquidity_capacity(d, p)
+        check('Liquidité, dépassement maximal en fraction de l’encours', max(0., excess.max()), hi=0)
 
     # ==========================================================
     # Contrôles WACI
@@ -1438,7 +1580,7 @@ if __name__ == '__main__':
 # Cette fonction calcule les indicateurs du benchmark, du portefeuille initial (Date 1) et du portefeuille optimisé (Date 2), 
 # puis les regroupe dans un tableau pour les comparer.
 
-def portfolio_metrics(d):
+def portfolio_metrics(d, p=None):
     rows = []
     for label, col in [('Benchmark', 'benchmark_weight'), ('Date 1', 'weight_date1'), ('Date 2', 'weight_date2')]:
         w = d[col]; known = d.return_12m_pct.notna(); coverage = float(w @ known)
@@ -1455,11 +1597,19 @@ def portfolio_metrics(d):
 
     result = pd.DataFrame(rows).set_index('allocation')
     result['historical_active_return_pp'] = result.historical_return_pct - result.loc['Benchmark', 'historical_return_pct']
+    result['turnover_vs_date1'] = [
+        (d[col] - d['weight_date1']).abs().sum() / 2
+        for col in ['benchmark_weight', 'weight_date1', 'weight_date2']
+    ]
+    if p and p.get('returns_history'):
+        matrix = tracking_error_matrix(d, p).to_numpy()
+        active_weights = d[['benchmark_weight', 'weight_date1', 'weight_date2']].sub(d['benchmark_weight'], axis=0)
+        result['tracking_error_annualized'] = np.linalg.norm(matrix @ active_weights.to_numpy(), axis=0)
     return result
 
 
 if __name__ == '__main__':
-    metrics = portfolio_metrics(result)
+    metrics = portfolio_metrics(result, p)
 
 if __name__ == '__main__':
     print(metrics.to_string())
@@ -1488,6 +1638,13 @@ def compare_allocations(d, metrics, p):
     c['delta_benchmark'] = c['weight_date2'] - c['benchmark_weight']
     c['delta_weight'] = c['weight_date2'] - c['weight_date1']
     c['trade_eur_m'] = c['delta_weight'] * p['aum_eur_m']
+    if p.get('max_adv_participation') is not None:
+        c['adv_eur_m'] = pd.to_numeric(d['adv_eur_m'], errors='raise')
+        c['trade_capacity_eur_m'] = liquidity_capacity(d, p) * p['aum_eur_m']
+        daily_capacity = c['adv_eur_m'] * p['max_adv_participation']
+        c['execution_days'] = (c['trade_eur_m'].abs() / daily_capacity.where(daily_capacity.gt(0))).where(
+            c['trade_eur_m'].abs() > 1e-7, 0.
+        )
 
     c['contribution_ecart_rendement_benchmark'] = (
         c['delta_benchmark'] * c['return_12m_pct']
@@ -1815,6 +1972,9 @@ REVIEW_NOTES = [
     "Le périmètre de la variation sur cinq ans est supposé comparable aux scopes 1 et 2. Les deux scopes suivent le même taux ; les CA passé et futur sont des hypothèses.",
     "Le filtrage repose sur eligible_same_gate, EXCLUDED si présent, et les contrôles de prepare_candidates. FLAGS et les paramètres de controverses/pétrole-gaz ne déclenchent pas ici de filtres supplémentaires ; le screening est délégué aux collègues.",
     "score_coverage_min et objective sont des paramètres hérités sans effet : le score disponible est esg_score_95, complété par le classement des rendements ; sa couverture par composante n'est pas disponible.",
+    "Le turnover vaut la moitié de la somme des écarts absolus de poids entre Date 1 et Date 2, sorties comprises. Les poids Date 1 représentent les positions avant transaction.",
+    "La tracking error est l'écart-type échantillonnal annualisé des rendements actifs à poids constants, calculé sur un historique commun à tout le benchmark.",
+    "La liquidité borne chaque achat ou vente par le volume quotidien moyen négocié (ADV) multiplié par le taux de participation et le nombre de séances. Une ligne détenue exige un ADV renseigné. Un nouveau titre sans ADV a une capacité d'achat nulle.",
     "Aucune hypothèse ni limite n'est assouplie automatiquement si l'optimisation est impossible."
 ]
 
@@ -1878,7 +2038,7 @@ if __name__ == '__main__':
         panel.to_excel(writer, sheet_name='Projections', index=False)
         pd.DataFrame(list(solver_info['carbon_limits'].items()), columns=['annee', 'waci_max']).to_excel(writer, sheet_name='Plafonds_WACI', index=False)
         waci_annual.to_excel(writer, sheet_name='WACI_annuel', index=False)
-        pd.DataFrame([{'parametre': k, 'valeur': json.dumps(v, ensure_ascii=False)} for k, v in {**p, 'projection': PROJECTION}.items()]).to_excel(writer, sheet_name='Parametres', index=False)
+        pd.DataFrame([{'parametre': k, 'valeur': json.dumps(v, ensure_ascii=False, default=str)} for k, v in {**p, 'projection': PROJECTION}.items()]).to_excel(writer, sheet_name='Parametres', index=False)
         pd.DataFrame({'note': REVIEW_NOTES}).to_excel(writer, sheet_name='Notes_methodologiques', index=False)
         portfolio_date2.to_excel(
             writer, sheet_name="Portefeuille_Date2", index=False
