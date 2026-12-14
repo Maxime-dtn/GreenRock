@@ -1,0 +1,15 @@
+{
+  "date_utc": "2026-12-14T10:51:20.358258+00:00",
+  "nb_lignes": 353,
+  "nb_isin_valides": 353,
+  "nb_lignes_dupliquees": 0,
+  "statuts": {
+    "AMBIGU": 179,
+    "PROPOSITION_COMPOSITE": 106,
+    "NOM_A_VERIFIER": 60,
+    "TYPE_A_VERIFIER": 7,
+    "PROPOSITION_UNIQUE": 1
+  },
+  "nb_candidats": 50603,
+  "nb_prets_collecte_prix": 0
+}

@@ -1,14 +1,10 @@
-#%% 
-"""GreenInvestment — construction climatique, sans classes.
+"""Construit et audite le portefeuille climatique de GreenInvestment.
 
-Installation : python -m pip install numpy pandas scipy matplotlib openpyxl
+Le classeur des entreprises définit l'univers. Le classement ESG historique
+complète les champs du modèle absents du nouveau fichier. Les poids initiaux
+viennent de l'onglet GreenInvestment de Date 1.
 
-Sources : Classement_362 et onglet Date 1 GreenInvestment.
-Les seuils sont modifiables dans PARAMETRES. Aucune certification Article 9
-ou conformité réglementaire complète n'est produite par ce programme.
-Les données du classeur sont illustratives. Les rendements servent seulement
-à une comparaison rétrospective, jamais à la sélection des titres.
-Pour les contraintes de marché, voir python portfolio.py --help.
+Pour les fichiers d'entrée et les contraintes de marché : python portfolio.py --help.
 """
 from pathlib import Path
 import argparse
@@ -25,55 +21,42 @@ import matplotlib.pyplot as plt
 from scipy.optimize import milp, Bounds, LinearConstraint
 
 
-
 DATA_DIR = Path(__file__).resolve().parent / "Data"
-universe_path = DATA_DIR / "data_base_ESG_Classement_complet.xlsx"
+universe_path = DATA_DIR / 'GreenInvestment_entreprises_27_colonnes.xlsx'
+reference_path = DATA_DIR / 'data_base_ESG_Classement_complet.xlsx'
 date1_path = DATA_DIR / "date1_portfolios.xlsx"
 
 output_dir = Path(__file__).resolve().parent / "Resultats_GreenInvestment"
-if __name__ == '__main__':
-    output_dir.mkdir(parents=True, exist_ok=True)
 
 
 PARAMETRES = {
     'fund': 'GreenInvestment',
-    'carbon_start_offset': None,  # None : toutes les années simulées ; 0 : Date 2 et futur seulement. 
+    'carbon_start_offset': None,  # None : toutes les années simulées ; 0 : Date 2 et futur seulement.
     'n_positions': 30,
-    'min_weight': .01, 
+    'min_weight': .01,
     'max_weight': .1,
     'max_sector': .25,                          # Pas plus de 25 % du portefeuille dans un même secteur
     'max_country': .40,                         # Pas plus de 40 % du portefeuille dans un même pays
     'max_region': .70,                          # Pas plus de 70 % du portefeuille dans une même région
-    'min_sectors': 5, 
+    'min_sectors': 5,
     'min_regions': 2,
-    
-    'core_min': .70, 
+
+    'core_min': .70,
     'core_max': .80,
-    'core_taxonomy_min': .20, 
+    'core_taxonomy_min': .20,
     'core_capex_min': .30,
 
-    'taxonomy_min': .10, 
+    'taxonomy_min': .10,
     'taxonomy_coverage_min': .80,               # Au moins 80 % du poids du portefeuille doit disposer d’une donnée d’alignement taxonomie.
-    'score_coverage_min': .60,                  # Chaque entreprise candidate doit disposer d’au moins 60 % des informations du score climatique
     'minimum_climate_score': .25,               # Chaque entreprise candidate doit obtenir un score climatique d’au moins 0,25 sur 1.
     'sector_carbon_quantile': .90,              # Une entreprise est écartée si son intensité carbone dépasse le 90ᵉ percentile de son secteur
     'high_emitter_quantile': .75,               # Une entreprise dépassant le 75ᵉ percentile d’intensité carbone de l’univers complet
     'initial_carbon_ratio': .50,                # La WACI du portefeuille doit être au maximum égale à 50 % de celle du benchmark,
     'annual_reduction': .07,                    # Trajectoire de réduction annuelle de 7 % par rapport à la base.
-    'years_since_base': 0, 
-    'base_waci': None, 
+    'years_since_base': 0,
+    'base_waci': None,
     'previous_waci': None,
-    'exclude_oil_gas_services': True,
-
-    # Proposition prudente : toute controverse en cours >=4. 
-    # La seconde règle dépasse le seul périmètre environnemental.
-
-
-    # objective = 'climate', ou 'esg'
-
-    'severe_controversy_threshold': 4,
     'accepted_sbti': ['validated 1.5', 'validated wb2'],        # Liste les statuts SBTi acceptés comme preuve de trajectoire validée : « validated 1.5 » pour une cible alignée sur 1,5 °C et « validated WB2 »
-    'objective': 'esg',                                         # Maximise le score climatique moyen pondéré du portefeuille.
     'aum_eur_m': 500.,                                          # Montant détenu par le fonds, en millions d’euros, pour calculer les contributions et les transactions.
     'max_turnover': None,                                      # Fraction de l'encours réallouée depuis Date 1.
     'max_tracking_error': None,                                # Volatilité active annualisée en décimal.
@@ -87,10 +70,45 @@ PARAMETRES = {
 }
 
 
-CI = 'carbon_intensity_s12_t_per_meur_revenue'                      # Désigne la colonne d’intensité carbone
-FLAGS = ['pab_exclusion_flag', 'ungc_oecd_violation_flag',          # Regroupe les colonnes signalant un motif d’exclusion
-         'controversial_weapons_flag', 'new_fossil_exploration_flag',
-         'coal_expansion_flag', 'gogel_expansion_listed_flag']
+CI = 'carbon_intensity_s12_t_per_meur_revenue'
+UNIVERSE_COLUMNS = {
+    'ISIN': 'isin',
+    'Nom de l’entreprise': 'name',
+    'Pays': 'country',
+    'Secteur d’activité': 'sector',
+    'Sous-secteur d’activité': 'sub_industry',
+    'Capitalisation boursière (Md€)': 'market_cap_eur_bn',
+    'Chiffre d’affaires (Md€)': 'revenue_eur_bn',
+    'Poids dans le benchmark (%)': 'benchmark_weight_pct',
+    'Émissions Scope 1 (MtCO₂e)': 'scope1_mt',
+    'Émissions Scope 2 (MtCO₂e)': 'scope2_mt',
+    'Émissions Scope 3 (MtCO₂e)': 'scope3_mt',
+    'Statut de validation SBTi': 'sbti_status',
+    'Année cible de neutralité carbone': 'net_zero_target_year',
+    'CA aligné sur la taxonomie (%)': 'taxonomy_aligned_rev_pct',
+    'CA lié au charbon (%)': 'coal_rev_pct',
+    'CA lié au pétrole (%)': 'oil_rev_pct',
+    'CA lié au gaz (%)': 'gas_rev_pct',
+    'CA lié à la production électrique fossile (%)': 'fossil_power_rev_pct',
+    'Nouvelle exploration fossile (0/1)': 'new_fossil_exploration_flag',
+    'Expansion du charbon (0/1)': 'coal_expansion_flag',
+    'Expansion pétrole/gaz – GOGEL (0/1)': 'gogel_expansion_listed_flag',
+    'Violation des principes UNGC/OCDE (0/1)': 'ungc_oecd_violation_flag',
+    'Armes controversées (0/1)': 'controversial_weapons_flag',
+    'CA lié au tabac (%)': 'tobacco_rev_pct',
+    'Rendement (%)': 'workbook_return_pct',
+    'Volatilité (%)': 'workbook_volatility_pct',
+    'Ticker Yahoo Finance': 'yahoo_ticker',
+}
+REFERENCE_FIELDS = [
+    'id', 'region', 'eligible_same_gate', 'esg_score_95', 'green_capex_pct',
+    'transition_plan_score_0_2', 'emissions_change_5y_pct', 'return_12m_pct',
+]
+SCREENING_FLAGS = [
+    'new_fossil_exploration_flag', 'coal_expansion_flag',
+    'gogel_expansion_listed_flag', 'ungc_oecd_violation_flag', 'controversial_weapons_flag',
+]
+DEFAULT_SCENARIO = 'Tendance prolongée'
 
 
 PROJECTION = {
@@ -99,59 +117,47 @@ PROJECTION = {
     'future_years': 5,
     'past_revenue_growth': 0.03,  # Hypothèse, pas une croissance historique observée.
     'scenarios': {
-        'Tendance prolongée': {'emissions_shift': 0.0, 'revenue_growth': 0.03},
+        DEFAULT_SCENARIO: {'emissions_shift': 0.0, 'revenue_growth': 0.03},
         'Décarbonation ralentie': {'emissions_shift': 0.02, 'revenue_growth': 0.03},
         'Décarbonation accélérée': {'emissions_shift': -0.02, 'revenue_growth': 0.03},
     },
 }
 
 
-#%%
-
-# Cette fonction vérifie que les paramètres choisis sont cohérents avant de lancer l’optimisation.
 def validate_parameters(p):
-
     if not isinstance(p['n_positions'], int) or not 20 <= p['n_positions'] <= 40:
         raise ValueError('Le nombre de positions doit être entier, entre 20 et 40.')
 
-    
     for key in ['min_weight', 'max_weight', 'max_sector', 'max_country',
                 'max_region', 'core_min', 'core_max', 'core_taxonomy_min',
                 'core_capex_min', 'taxonomy_min', 'taxonomy_coverage_min',
-                'score_coverage_min', 'minimum_climate_score',
+                'minimum_climate_score',
                 'sector_carbon_quantile', 'high_emitter_quantile',
                 'initial_carbon_ratio']:
         if not np.isfinite(p[key]) or not 0 <= p[key] <= 1:
             raise ValueError(f'{key} doit être entre 0 et 1.')
 
-        
     n = p['n_positions']
     if not 0 < p['min_weight'] <= p['max_weight'] or not n*p['min_weight'] <= 1 <= n*p['max_weight']:
         raise ValueError('Bornes de poids incompatibles avec le nombre de positions.')
 
-    
     if p['core_min'] > p['core_max']:
         raise ValueError('Bornes cœur climatique invalides.')
 
-    
     if not 0 <= p['annual_reduction'] < 1 or not isinstance(p['years_since_base'], int) or p['years_since_base'] < 0:
         raise ValueError('Trajectoire invalide.')
 
-    
     for key in ['base_waci', 'previous_waci']:
         if p[key] is not None and (not np.isfinite(p[key]) or p[key] < 0):
             raise ValueError(f'{key} doit être positif ou nul.')
 
-
     if p['years_since_base'] and p['base_waci'] is None:
         raise ValueError('Renseigner base_waci pour une année postérieure à Date 2.')
 
-    
     for key in ['min_sectors', 'min_regions']:
         if not isinstance(p[key], int) or not 1 <= p[key] <= n:
             raise ValueError(f'{key} invalide.')
 
-        
     if not np.isfinite([p['aum_eur_m'], p['time_limit'], p['mip_rel_gap']]).all() or p['time_limit'] <= 0 or p['mip_rel_gap'] < 0:
         raise ValueError('Encours et paramètres solveur invalides.')
     if p['aum_eur_m'] <= 0:
@@ -173,23 +179,7 @@ def validate_parameters(p):
             raise ValueError(f'{key} doit être un entier strictement positif.')
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Optimise le portefeuille GreenInvestment.')
-    parser.add_argument('--max-turnover', type=float, help='Plafond de turnover depuis Date 1, en décimal.')
-    parser.add_argument('--max-tracking-error', type=float, help='Plafond de tracking error annualisée, en décimal.')
-    parser.add_argument('--returns-history', help='CSV : date au format AAAA-MM-JJ, puis une colonne par id. Rendements décimaux à fréquence régulière, dans une même devise.')
-    parser.add_argument('--returns-per-year', type=int, help='Nombre de périodes par an. Par défaut : 252.')
-    parser.add_argument('--adv-file', help='CSV : id, adv_eur_m (volume quotidien moyen négocié en millions d’euros).')
-    parser.add_argument('--max-adv-participation', type=float, help='Fraction maximale du volume quotidien moyen négocié par séance, en décimal.')
-    parser.add_argument('--liquidity-days', type=int, help='Nombre de séances pour rééquilibrer. Par défaut : 5.')
-    parser.set_defaults(**PARAMETRES)
-    p = vars(parser.parse_args())
-    validate_parameters(p)
-
-
-#%%
-
-# On applique la fonction parse_bool pour compléter les colonnes de flags avec des valeurs booléennes True/False ou NaN. 
+# On applique la fonction parse_bool pour compléter les colonnes de flags avec des valeurs booléennes True/False ou NaN.
 def parse_bool(series):
 
     mapping = {'true': True, '1': True, '1.0': True, 'yes': True, 'oui': True,
@@ -202,146 +192,172 @@ def check_ids(df, label):
 
     if df['id'].isna().any():
         raise ValueError(f'{label} : identifiant manquant.')
-    
+
     df['id'] = df['id'].astype(str).str.strip()
-    
+
     if df['id'].eq('').any() or df['id'].duplicated().any():
         raise ValueError(f'{label} : identifiant vide ou doublonné.')
 
 
-# Cette fonction sert à calculer des poids normalisés à partir de pourcentages. Elle vérifie que les valeurs sont numériques, non négatives et que leur somme est proche de 100 %. 
-# Si la somme n’est pas exactement 100 %, elle normalise les poids pour qu’ils totalisent 1.0.
-def normalize_weights(values, label):
+def require_columns(frame, columns, label):
+    missing = sorted(set(columns) - set(frame))
+    if missing:
+        raise ValueError(f'{label} : colonnes absentes {missing}.')
 
-    v = pd.to_numeric(values, errors='raise')
-    if v.isna().any() or not np.isfinite(v).all() or (v < 0).any():
+
+def normalize_weights(values, label, reference_total=100.):
+    """Convertit en fractions les poids d'un univers complet ou restreint."""
+    weights = pd.to_numeric(values, errors='raise')
+    if weights.isna().any() or not np.isfinite(weights).all() or weights.lt(0).any():
         raise ValueError(f'{label} : poids invalides.')
 
-    total = v.sum()
-
-    if abs(total - 100) > .05:
-        raise ValueError(f'{label} : somme {total}, attendue proche de 100 %.')
-
+    total = weights.sum()
+    if total <= 0 or min(abs(total - 100), abs(total - reference_total)) > .05:
+        raise ValueError(f'{label} : somme {total:.6f} %, attendue proche de {reference_total:.6f} % ou de 100 %.')
     if not np.isclose(total, 100, atol=1e-9, rtol=0):
-        warnings.warn(f'{label} : somme {total:.6f} %, normalisation des arrondis.')
+        warnings.warn(f'{label} : poids ramenés à 100 % depuis {total:.6f} %.', stacklevel=2)
+    return weights / total
 
-    return v / total
 
-#%%
+def load_company_universe(workbook, esg_path):
+    """Charge l'univers courant et rapproche les données ESG par nom et pays."""
+    with pd.ExcelFile(workbook) as book:
+        if 'Entreprises' not in book.sheet_names:
+            return book.parse('Classement_362'), 100.
+        companies = book.parse('Entreprises')
 
-def load_data(universe_path, date1_path, p):
+    require_columns(companies, UNIVERSE_COLUMNS, 'Entreprises')
+    companies = companies[list(UNIVERSE_COLUMNS)].rename(columns=UNIVERSE_COLUMNS)
+    companies['isin'] = companies['isin'].astype('string').str.strip().str.upper()
+    valid_isin = companies['isin'].str.fullmatch(r'[A-Z]{2}[A-Z0-9]{9}[0-9]', na=False)
+    if not valid_isin.all() or companies['isin'].duplicated().any():
+        raise ValueError('Entreprises : ISIN manquants, mal formés ou en double.')
 
-    date1_path = Path(date1_path)
-    if not date1_path.exists() and date1_path.name == 'date1_portfolios.xlsx':
-        alternative = date1_path.with_name('date1_portfolios(1).xlsx')
+    reference = pd.read_excel(esg_path, sheet_name='Classement_362')
+    keys = ['name', 'country']
+    require_columns(reference, keys + REFERENCE_FIELDS + ['benchmark_weight_pct', CI], 'Référence ESG')
+    optional = ['exclusion_reason', 'trajectory_verified_flag', 'EXCLUDED', 'pab_exclusion_flag']
+    reference = reference[
+        keys + REFERENCE_FIELDS + ['benchmark_weight_pct', CI] + [col for col in optional if col in reference]
+    ].rename(columns={'benchmark_weight_pct': 'legacy_benchmark_weight_pct', CI: 'ci_provided_source'})
+    for frame in (companies, reference):
+        for key in keys:
+            frame[key] = frame[key].astype('string').str.strip()
+        if frame[keys].isna().any().any() or frame[keys].eq('').any().any():
+            raise ValueError('Le rapprochement ESG exige un nom et un pays pour chaque entreprise.')
+
+    companies = companies.merge(reference, on=keys, how='left', validate='one_to_one')
+    unmatched = companies.loc[companies['id'].isna(), 'name']
+    if not unmatched.empty:
+        raise ValueError('Entreprises absentes de la référence ESG : ' + ', '.join(unmatched))
+
+    gate = parse_bool(companies['eligible_same_gate']).fillna(False)
+    for flag in SCREENING_FLAGS:
+        clear = parse_bool(companies[flag]).eq(False).fillna(False)
+        gate &= clear
+    tobacco = pd.to_numeric(companies['tobacco_rev_pct'], errors='raise')
+    gate &= tobacco.ge(0) & tobacco.lt(5)
+    companies['eligible_same_gate'] = gate
+
+    # Le score et la comparaison utilisent une seule série de rendements sur tout l'univers.
+    returns = pd.to_numeric(companies['workbook_return_pct'], errors='raise')
+    if not np.isfinite(returns.dropna()).all() or returns.lt(-100).any():
+        raise ValueError('Entreprises : rendements en pourcentage invalides.')
+    if returns.notna().all():
+        companies['return_12m_pct'] = returns
+        companies['return_source'] = 'Classeur Entreprises'
+    else:
+        companies['return_source'] = 'Classement ESG historique (illustratif)'
+
+    companies['workbook_return_pct'] = returns
+    reference_total = pd.to_numeric(companies.pop('legacy_benchmark_weight_pct'), errors='raise').sum()
+    return companies, reference_total
+
+
+def load_date1_weights(workbook, fund):
+    """Lit les poids initiaux à partir de la ligne d'en-tête du fonds."""
+    workbook = Path(workbook)
+    if not workbook.exists() and workbook.name == 'date1_portfolios.xlsx':
+        alternative = workbook.with_name('date1_portfolios(1).xlsx')
         if alternative.exists():
-            date1_path = alternative
-    df = pd.read_excel(universe_path, sheet_name='Classement_362')
+            workbook = alternative
+    with pd.ExcelFile(workbook) as book:
+        raw = book.parse(fund, header=None)
+        headers = raw.index[raw.iloc[:, 0].astype(str).str.strip().eq('id')]
+        if len(headers) != 1:
+            raise ValueError('En-tête Date 1 introuvable ou ambigu.')
+        initial = book.parse(fund, header=int(headers[0]))
 
-    # Vérifie que toutes les colonnes attendues sont présentes dans l’univers. Si ce n’est pas le cas, on lève une exception avec la liste des colonnes manquantes.
-    required = ['id', 'name', 'sector', 'country', 'region', 'sub_industry', CI,
-                'benchmark_weight_pct', 'return_12m_pct', 'esg_score_95',
-                'eligible_same_gate', 'tobacco_rev_pct', 'coal_rev_pct',
-                'oil_rev_pct', 'gas_rev_pct', 'water_controversy_0_5',
-                'ongoing_controversies', 'max_ongoing_severity',
-                'taxonomy_aligned_rev_pct', 'green_capex_pct',
-                'emissions_change_5y_pct', 'transition_plan_score_0_2',
-                'sbti_status', 'scope1_mt', 'scope2_mt', 'revenue_eur_bn'] + FLAGS
-    
-    missing = sorted(set(required) - set(df))
+    require_columns(initial, ['id', 'weight_pct'], 'Date 1')
+    initial = initial.loc[initial['id'].notna() & initial['id'].astype(str).str.strip().str.lower().ne('total')].copy()
+    check_ids(initial, 'Date 1')
+    initial['weight_date1'] = normalize_weights(initial['weight_pct'], 'Date 1')
+    return initial.set_index('id')['weight_date1']
 
-    if missing:
-        raise ValueError(f'Colonnes absentes : {missing}')
 
-    # numérise les colonnes attendues et lève une exception si une valeur non numérique est trouvée.
+def load_data(universe_path, date1_path, p, *, esg_path=None):
+    """Valide l'univers et joint les positions initiales et les volumes fournis."""
+    df, reference_total = load_company_universe(universe_path, esg_path or reference_path)
+    require_columns(df, REFERENCE_FIELDS + [
+        'name', 'sector', 'country', 'benchmark_weight_pct', 'taxonomy_aligned_rev_pct',
+        'sbti_status', 'scope1_mt', 'scope2_mt', 'revenue_eur_bn',
+    ], 'Univers')
     check_ids(df, 'Univers')
-    numeric = [CI, 'benchmark_weight_pct', 'return_12m_pct', 'esg_score_95',
-               'tobacco_rev_pct', 'coal_rev_pct', 'oil_rev_pct', 'gas_rev_pct',
-               'water_controversy_0_5', 'ongoing_controversies',
-               'max_ongoing_severity', 'taxonomy_aligned_rev_pct',
-               'green_capex_pct', 'emissions_change_5y_pct', 'transition_plan_score_0_2']
-    
+
+    numeric = [
+        'return_12m_pct', 'esg_score_95', 'taxonomy_aligned_rev_pct', 'green_capex_pct',
+        'emissions_change_5y_pct', 'transition_plan_score_0_2', 'scope1_mt',
+        'scope2_mt', 'revenue_eur_bn',
+    ]
     for col in numeric:
         df[col] = pd.to_numeric(df[col], errors='raise')
+        if not np.isfinite(df[col].dropna()).all():
+            raise ValueError(f'{col} contient une valeur infinie.')
 
-    for col in ['scope1_mt', 'scope2_mt', 'revenue_eur_bn']:
-        df[col] = pd.to_numeric(df[col], errors='raise')
-    if not np.isfinite(df[['scope1_mt', 'scope2_mt', 'revenue_eur_bn']]).all().all() or (df[['scope1_mt', 'scope2_mt']] < 0).any().any() or df.revenue_eur_bn.le(0).any():
-        raise ValueError('Scopes ou CA invalides.')
-    df['ci_provided_source'] = df[CI]
+    carbon = df[['scope1_mt', 'scope2_mt', 'revenue_eur_bn']]
+    if carbon.isna().any().any() or carbon[['scope1_mt', 'scope2_mt']].lt(0).any().any() or carbon.revenue_eur_bn.le(0).any():
+        raise ValueError('Scopes ou chiffre d’affaires invalides.')
+    if CI in df:
+        df['ci_provided_source'] = pd.to_numeric(df[CI], errors='raise')
     df[CI] = (df.scope1_mt + df.scope2_mt) * 1000 / df.revenue_eur_bn
-    for col in ['taxonomy_aligned_rev_pct', 'green_capex_pct']:
-        if not df[col].dropna().between(0, 100).all():
-            raise ValueError(f'{col} doit être entre 0 et 100.')
-    if not df.esg_score_95.dropna().between(0, 95).all():
-        raise ValueError('esg_score_95 doit être entre 0 et 95.')
 
-    # Normalise les poids du benchmark pour qu’ils totalisent 1.0 et les ajoute à l’univers.
-    df['benchmark_weight'] = normalize_weights(df['benchmark_weight_pct'], 'Benchmark')
+    for col, maximum in [('taxonomy_aligned_rev_pct', 100), ('green_capex_pct', 100), ('esg_score_95', 95)]:
+        if not df[col].dropna().between(0, maximum).all():
+            raise ValueError(f'{col} doit être entre 0 et {maximum}.')
 
-    # Récupère les données du fichier date1_portfolio, onglet p['fund'] (GreenInvestement dans notre cas)
-    raw = pd.read_excel(date1_path, sheet_name=p['fund'], header=None)
-    headers = raw.index[raw.iloc[:, 0].astype(str).str.strip().eq('id')]
-    
-    if len(headers) != 1:
-        raise ValueError('En-tête Date 1 introuvable ou ambigu.')
-    initial = pd.read_excel(date1_path, sheet_name=p['fund'], header=int(headers[0]))
-    initial = initial[initial['id'].notna() & ~initial['id'].astype(str).str.strip().str.lower().eq('total')].copy()
-    
-    check_ids(initial, 'Date 1')
-
-
-    # Ici on vérifie que tous les titres de Date 1 sont bien présents dans l’univers. Si ce n’est pas le cas, on lève une exception avec la liste des titres manquants.
-    unknown = set(initial.id) - set(df.id)
-    
-    if unknown:
-        raise ValueError(f'Titres Date 1 absents de l’univers : {sorted(unknown)}')
-
-    # Calcul les poids normalisés de Date 1 et les fusionne avec l’univers. Les titres non présents dans Date 1 reçoivent un poids nul.
-    initial['weight_date1'] = normalize_weights(initial['weight_pct'], 'Date 1')
-    df = df.merge(initial[['id', 'weight_date1']], on='id', how='left', validate='one_to_one')
-    df['weight_date1'] = df['weight_date1'].fillna(0.)
+    df['benchmark_weight'] = normalize_weights(df['benchmark_weight_pct'], 'Benchmark', reference_total)
+    weights = load_date1_weights(date1_path, p['fund'])
+    unknown = weights.index.difference(df['id'])
+    if not unknown.empty:
+        raise ValueError(f'Titres Date 1 absents de l’univers : {unknown.tolist()}')
+    df['weight_date1'] = df['id'].map(weights).fillna(0.)
 
     if p.get('adv_file'):
         adv = pd.read_csv(p['adv_file'], dtype={'id': 'string'})
-        if not {'id', 'adv_eur_m'} <= set(adv):
-            raise ValueError('Colonnes requises pour la liquidité : id, adv_eur_m.')
+        require_columns(adv, ['id', 'adv_eur_m'], 'Volumes de marché')
+        if 'isin' in df:
+            adv['id'] = adv['id'].str.strip().replace(df.set_index('isin')['id'].to_dict())
         check_ids(adv, 'Volumes de marché')
-        df = df.drop(columns='adv_eur_m', errors='ignore').merge(
-            adv[['id', 'adv_eur_m']], on='id', how='left', validate='one_to_one'
-        )
+        df['adv_eur_m'] = df['id'].map(adv.set_index('id')['adv_eur_m'])
 
     return df
 
 
-if __name__ == '__main__':
-    universe = load_data(universe_path, date1_path, p)
-if __name__ == '__main__':
-    print(f'Univers chargé : {len(universe)} entreprises, {universe.benchmark_weight.sum():.2%} du benchmark.')
-if __name__ == '__main__':
-    print(f'Date 1 : {len(universe.loc[universe.weight_date1>0])} positions, {universe.weight_date1.sum():.2%} du portefeuille.')
-if __name__ == '__main__':
-    print(universe.head(10).to_string(index=False, formatters={'benchmark_weight': '{:.2%}'.format, 'weight_date1': '{:.2%}'.format}))
-
-#%%
-
-# Ajoute à chaque entreprise les informations nécessaires à sa sélection : 
-# scores, niveau d’intensité carbone, trajectoire vérifiée et appartenance au cœur climatique
 def prepare_candidates(universe, p):
-
+    """Calcule les scores, l'admissibilité et l'appartenance au cœur climatique."""
     df = universe.copy()
     df['taxonomy'] = df['taxonomy_aligned_rev_pct'] / 100
     df['green_capex'] = df['green_capex_pct'] / 100
 
     # Ici on regroupe les entreprises par secteur
-    # On calcule le percentile d’intensité carbone pour chaque secteur et on l’ajoute à chaque entreprise. 
+    # On calcule le percentile d’intensité carbone pour chaque secteur et on l’ajoute à chaque entreprise.
     # On inscrit ce score dans une nouvelle colonne 'sector_carbon_limit'.
     df['sector_carbon_limit'] = df.groupby('sector')[CI].transform(lambda x: x.quantile(p['sector_carbon_quantile']))
 
     # Maintenant, on repère les entreprises fortement émettrices à l’échelle de l’univers
     # Dans une nouvelle colonne 'high_emitter', on indique True pour les entreprises dont l’intensité carbone dépasse le 75ᵉ percentile de l’univers, et False sinon.
     df['high_emitter'] = df[CI] > df[CI].quantile(p['high_emitter_quantile'])
-    
+
 
     # Classement croissant : le meilleur rendement a le rang le plus élevé.
     rank = df['return_12m_pct'].rank(method='average')
@@ -355,7 +371,7 @@ def prepare_candidates(universe, p):
     df['final_score_100'] = df['esg_score_95'] + df['return_score_5']
 
     # Score que l'optimisation doit maximiser.
-    df['objective_score'] = df['final_score_100'] / 100 
+    df['objective_score'] = df['final_score_100'] / 100
 
     # Ici, on détermine si chaque entreprise possède une trajectoire climatique considérée comme vérifiée (en comparant le statut SBTi à une liste de statuts acceptés).
     df['verified_trajectory'] = df['sbti_status'].astype('string').str.strip().str.lower().isin(p['accepted_sbti'])
@@ -379,7 +395,7 @@ def prepare_candidates(universe, p):
         for i in np.flatnonzero(np.asarray(mask.fillna(True), dtype=bool)):
             reasons[i].append(reason)
 
-    # On applique ensuite cette fonction pour rejeter les entreprises qui ne sont pas éligibles selon les critères de screening des collègues. 
+    # On applique ensuite cette fonction pour rejeter les entreprises qui ne sont pas éligibles selon les critères de screening des collègues.
     gate = parse_bool(df['eligible_same_gate'])
     reject(~gate, 'Screening collègues refusé ou incomplet')
 
@@ -400,19 +416,6 @@ def prepare_candidates(universe, p):
     df['admissible'] = df['admission_reasons'].eq('')
     return df
 
-
-
-if __name__ == '__main__':
-    candidates = prepare_candidates(universe, p)
-if __name__ == '__main__':
-    print(f"Entreprises admissibles : {candidates['admissible'].sum()}")
-if __name__ == '__main__':
-    print(
-        "Entreprises admissibles du cœur climatique :",
-        (candidates["admissible"] & candidates["core"]).sum()
-    )
-
-#%%
 
 # On reconstitue ici les valeurs de S1, S2 et CA
 def extrapolate_company_data(d):
@@ -607,7 +610,7 @@ def extrapolate_company_data(d):
                 )
             elif offset == 0:
                 frame['data_type'] = (
-                    'Donnée du fichier illustratif'
+                    'Donnée du classeur d’univers'
                 )
             else:
                 frame['data_type'] = (
@@ -680,18 +683,10 @@ def extrapolate_company_data(d):
     return result[columns]
 
 
-if __name__ == '__main__':
-    panel = extrapolate_company_data(universe)
-if __name__ == '__main__':
-    print(panel.head())
-
-
-
-
 # Cette fonction calcule la WACI maximale autorisée pour ton portefeuille.
 # On compare trois limites : la moitié de la WACI du benchmark, la trajectoire de réduction annuelle par rapport à une base fixe, et la WACI de l’année précédente.
 # Puis on contraint notre portefeuille à respecter la limite la plus exigeante
-def prepare_carbon_panel(d, p, projection_panel=None, scenario='Tendance prolongée'):
+def prepare_carbon_panel(d, p, projection_panel=None, scenario=DEFAULT_SCENARIO):
     """Valide les données annuelles et la couverture complète du benchmark."""
     if d.empty or d.id.isna().any() or d.id.duplicated().any():
         raise ValueError('Univers vide ou identifiants manquants/dupliqués.')
@@ -740,7 +735,7 @@ def carbon_limit(
     d,
     p,
     projection_panel=None,
-    scenario='Tendance prolongée'
+    scenario=DEFAULT_SCENARIO
 ):
     """
     Calcule le WACI maximal autorisé pour chaque année.
@@ -918,26 +913,6 @@ def carbon_limit(
 
     return limits_by_year
 
-# Maintenant, on cherche la meilleur combinaison possible d'entreprise 
-# compatible avec la WACI, la diversification, la taxonomie et le cœur climatique.
-# Il s'agit d'une optimisation linéaire mixte en nombres entiers (MILP) : 
-# On possèdes des variables entières binaires (pour la sélection des entreprises) et des variables continues (pour les poids des entreprises).
-# On maximise la somme des scores pondérés par les poids des entreprises, tout en respectant les contraintes de poids minimum et maximum, ainsi que les contraintes de diversification imposées par les variables binaires et continues.
-
-if __name__ == '__main__':
-    carbon_limits = carbon_limit(
-        candidates,
-        p,
-        projection_panel=panel,
-        scenario='Tendance prolongée'
-    )
-
-if __name__ == '__main__':
-    print(carbon_limits)
-
-
-#%% 
-
 def tracking_error_matrix(d, p):
     """Transforme les poids actifs en rendements centrés et annualisés."""
     history = pd.read_csv(p['returns_history'])
@@ -946,6 +921,10 @@ def tracking_error_matrix(d, p):
     dates = pd.to_datetime(history['date'], format='%Y-%m-%d', errors='raise')
     if dates.isna().any() or dates.duplicated().any():
         raise ValueError('Historique : dates manquantes ou en double.')
+    if 'isin' in d:
+        history = history.rename(columns=d.set_index('isin')['id'].to_dict())
+        if history.columns.duplicated().any():
+            raise ValueError('Historique : plusieurs colonnes de rendements pour le même titre.')
     missing = d.loc[~d['id'].isin(history.columns), 'id']
     if not missing.empty:
         raise ValueError('Historique : rendements absents pour ' + ', '.join(missing))
@@ -974,8 +953,8 @@ def liquidity_capacity(d, p):
     return adv.fillna(0) * (p['max_adv_participation'] * days / p['aum_eur_m'])
 
 
-def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongée'):
-
+def optimize_portfolio(d, p, projection_panel=None, scenario=DEFAULT_SCENARIO):
+    """Maximise le score pondéré sous les contraintes du mandat."""
     validate_parameters(p)
     if projection_panel is not None:
         projection_panel = prepare_carbon_panel(d, p, projection_panel, scenario)
@@ -997,7 +976,7 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
 
     # Recense les secteurs et régions disponibles
     groups = [(col, value) for col in ['sector', 'region'] for value in sorted(a[col].unique())]
-    # Il s'agit de la taille du problème d'optimisation : 2*n variables pour les poids et les sélections binaires, 
+    # Il s'agit de la taille du problème d'optimisation : 2*n variables pour les poids et les sélections binaires,
     # plus une variable binaire par groupe et une variable continue par vente éventuelle.
     sale_positions = np.flatnonzero(a['weight_date1'].gt(0)) if turnover_cap is not None else np.empty(0, dtype=int)
     sale_variables = 2*n + len(groups) + np.arange(len(sale_positions))
@@ -1021,7 +1000,7 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
         if impossible.any():
             raise ValueError('Poids maximum inaccessible dans le délai de liquidité : '
                              + ', '.join(a.loc[impossible, 'id']))
-    # Ici on indique au solveur quelles sont les variables qui doivent être entières ou continues. 
+    # Ici on indique au solveur quelles sont les variables qui doivent être entières ou continues.
     integrality = np.zeros(size, dtype=int)
     integrality[n:2*n + len(groups)] = 1
     rows, lbs, ubs = [], [], []
@@ -1031,7 +1010,7 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
     def add(indices, values, lo=-np.inf, hi=np.inf):
         row = np.zeros(size); row[np.asarray(indices, dtype=int)] = values
         rows.append(row); lbs.append(lo); ubs.append(hi)
-    
+
     wi = np.arange(n)
     zi = n + wi
 
@@ -1047,14 +1026,14 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
     # On impose que le nombre de positions sélectionnées soit exactement n_positions.
     add(zi, 1, p['n_positions'], p['n_positions'])
 
-    # Si une entreprise n'est pas sélectionnée (zi = 0), on impose à son poids d'être nul. 
+    # Si une entreprise n'est pas sélectionnée (zi = 0), on impose à son poids d'être nul.
     # Inversement, si une entreprise est sélectionnée (zi = 1), son poids doit être compris entre min_weight et max_weight.
     for i in wi:
         add([i, n+i], [1, -p['max_weight']], hi=0)
         add([i, n+i], [1, -p['min_weight']], lo=0)
 
     # On impose la contrainte de WACI maximale pour le portefeuille
-    
+
     # Contraintes carbone
     if projection_panel is None:
         # Fonctionnement classique avec une seule WACI
@@ -1156,11 +1135,11 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
     add(wi, a['taxonomy'].fillna(0), lo=p['taxonomy_min'])
     add(wi, a['taxonomy'].notna().astype(float), lo=p['taxonomy_coverage_min'])
 
-    # On impose la contrainte sur le coeur climatique pour le portefeuille : 
+    # On impose la contrainte sur le coeur climatique pour le portefeuille :
     # le poids total des entreprises appartenant au coeur climatique doit être compris entre core_min et core_max.
     add(wi, a['core'].astype(float), p['core_min'], p['core_max'])
 
-    # Pour chaque dimension de diversification (secteur, pays, région), on impose que le poids total des entreprises appartenant à un même groupe 
+    # Pour chaque dimension de diversification (secteur, pays, région), on impose que le poids total des entreprises appartenant à un même groupe
     # ne dépasse pas la limite maximale définie dans les paramètres.
     for col in ['sector', 'country', 'region']:
         for _, idx in a.groupby(col).groups.items():
@@ -1213,7 +1192,7 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
             raise RuntimeError('Tracking error incompressible au-dessus du plafond.')
         add(wi, coefficients / scale, hi=rhs / scale)
 
-    
+
     weights = pd.Series(res.x[:n], index=a.id)
     result = d.copy(); result['weight_date2'] = result.id.map(weights).fillna(0.)
     result['weight_date2'] = result['weight_date2'].mask(result['weight_date2'].abs() < 1e-9, 0.)
@@ -1221,16 +1200,15 @@ def optimize_portfolio(d, p, projection_panel=None, scenario='Tendance prolongé
                     'objective_value': float(-res.fun), 'carbon_limits': limits, 'scenario': scenario}
 
 
-
 # On vérifie ensuite que le portefeuille final respecte bien toutes les contraintes imposées.
-    
-    # Fonction permettant de vérier qu'une contrainte est respectée. 
+
+    # Fonction permettant de vérier qu'une contrainte est respectée.
     # Elle prend en entrée le nom de la contrainte, la valeur calculée, ainsi que les bornes inférieure et supérieure.
 def audit_constraints(
     d,
     p,
     projection_panel=None,
-    scenario='Tendance prolongée'
+    scenario=DEFAULT_SCENARIO
 ):
     """
     Vérifie les contraintes du portefeuille, notamment
@@ -1518,75 +1496,16 @@ def audit_constraints(
     return checks
 
 
-
-
-# %% 7. Optimiser les poids
-
-if __name__ == '__main__':
-    candidates.to_csv(output_dir / 'diagnostic_candidats.csv', index=False)
-if __name__ == '__main__':
-    result, solver_info = optimize_portfolio(candidates, p, projection_panel=panel, scenario='Tendance prolongée')
-
-if __name__ == '__main__':
-    print("Message du solveur :", solver_info["message"])
-if __name__ == '__main__':
-    print(f"Écart d'optimalité : {solver_info['mip_gap']:.8f}")
-if __name__ == '__main__':
-    print(
-        "Score final pondéré sur 100 :",
-        round(100 * solver_info["objective_value"], 2)
-    )
-
-if __name__ == '__main__':
-    checks = audit_constraints(result, p, projection_panel=panel, scenario='Tendance prolongée')
-
-if __name__ == '__main__':
-    print(checks.to_string(index=False))
-
-
-
-#%% 
-
-
-if __name__ == '__main__':
-    portfolio_date2 = (
-        result.loc[result["weight_date2"] > 1e-7]
-        .sort_values("weight_date2", ascending=False)
-        .copy()
-    )
-
-if __name__ == '__main__':
-    portfolio_date2["weight_pct"] = portfolio_date2["weight_date2"] * 100
-
-if __name__ == '__main__':
-    portfolio_date2["amount_eur_m"] = (
-        portfolio_date2["weight_date2"] * p["aum_eur_m"]
-    )
-
-if __name__ == '__main__':
-    columns = [
-        "id", "name", "sector", "country", "region",
-        "weight_pct", "amount_eur_m",
-        "esg_score_95", "return_score_5", "final_score_100", "core"
-    ]
-
-if __name__ == '__main__':
-    print(portfolio_date2[columns].to_string(index=False))
-
-
-
-#%%
-
-# Cette fonction calcule les indicateurs du benchmark, du portefeuille initial (Date 1) et du portefeuille optimisé (Date 2), 
+# Cette fonction calcule les indicateurs du benchmark, du portefeuille initial (Date 1) et du portefeuille optimisé (Date 2),
 # puis les regroupe dans un tableau pour les comparer.
 
 def portfolio_metrics(d, p=None):
     rows = []
     for label, col in [('Benchmark', 'benchmark_weight'), ('Date 1', 'weight_date1'), ('Date 2', 'weight_date2')]:
         w = d[col]; known = d.return_12m_pct.notna(); coverage = float(w @ known)
-        rows.append({'allocation': label, 
+        rows.append({'allocation': label,
                      'positions': int((w > 1e-7).sum()),
-                     'waci_s12': w @ d[CI], 
+                     'waci_s12': w @ d[CI],
                      'taxonomy_lower_bound': w @ d.taxonomy.fillna(0),
                      'core_weight': w @ d.core,
                      'esg_score95_lower_bound': w @ d.esg_score_95.fillna(0),
@@ -1608,16 +1527,7 @@ def portfolio_metrics(d, p=None):
     return result
 
 
-if __name__ == '__main__':
-    metrics = portfolio_metrics(result, p)
-
-if __name__ == '__main__':
-    print(metrics.to_string())
-
-
-#%% 
-
-# Cette fonction compare les allocations de Date 1 et Date 2, en calculant les contributions en points de pourcentage, 
+# Cette fonction compare les allocations de Date 1 et Date 2, en calculant les contributions en points de pourcentage,
 # les décisions d'achat ou de vente, ainsi que les raisons de sélection ou de rejet des entreprises.
 def compare_allocations(d, metrics, p):
 
@@ -1630,6 +1540,7 @@ def compare_allocations(d, metrics, p):
         'benchmark_weight', 'weight_date1', 'weight_date2',
         'return_12m_pct'
     ]
+    columns += [col for col in ('isin', 'yahoo_ticker', 'return_source') if col in d]
 
     for col in columns:
         c[col] = d[col]
@@ -1660,14 +1571,6 @@ def compare_allocations(d, metrics, p):
     )
 
     return c
-
-
-if __name__ == '__main__':
-    comparison = compare_allocations(result, metrics, p)
-if __name__ == '__main__':
-    print(comparison.to_string())
-
-#%% 
 
 
 def _save_plot(fig, output, filename, show=False):
@@ -1736,7 +1639,7 @@ def plot_metrics(metrics, output, show=False):
 def plot_extrapolated_evolutions(
     panel,
     output,
-    scenario='Tendance prolongée',
+    scenario=DEFAULT_SCENARIO,
     ids=None,
     show=False
 ):
@@ -1943,35 +1846,17 @@ def plot_extrapolated_evolutions(
     )
 
 
-
-
-if __name__ == '__main__':
-    plot_extrapolated_evolutions(
-        panel=panel,
-        output=output_dir,
-        scenario='Tendance prolongée',
-        ids=['edf', 'apple', 'orange']
-    )
-
-if __name__ == '__main__':
-    plot_extrapolated_evolutions(
-        panel=panel,
-        output=output_dir,
-        scenario='Tendance prolongée'
-    )
-
-
-
 REVIEW_NOTES = [
-    "Le score final inclut 95 points ESG et 5 points de rendement passé. Le commentaire initial sur l'absence de rendement dans la sélection est obsolète, conservé à la demande de l'auteur.",
-    "L'intensité de référence est recalculée avec S1+S2 et CA pour être identique aux projections ; ci_provided_source conserve la valeur initiale arrondie.",
+    "Le classeur Entreprises définit l'univers et les ISIN. Le classement ESG historique complète la région, le score ESG, le filtre d'admissibilité, les CapEx verts, le plan de transition et la variation d'émissions sur cinq ans. Le rapprochement utilise le nom et le pays. L'ID historique relie les poids de Date 1.",
+    "Les poids du benchmark sont renormalisés à 100 % sur les entreprises retenues dans le classeur. benchmark_weight_pct conserve les poids avant renormalisation.",
+    "Le score incorpore 95 points ESG et 5 points de rendement. Le champ Rendement (%) du classeur doit couvrir la période Date 1–Date 2 et tout l'univers pour être utilisé. Si la couverture est incomplète, le modèle utilise les rendements illustratifs du classement ESG pour tout l'univers. La colonne return_source indique la source retenue.",
+    "L'intensité de référence est recalculée avec les scopes 1 et 2 et le chiffre d’affaires. ci_provided_source conserve la valeur du classement ESG historique.",
     "Les poids Date 2 sont constants sur toutes les années contraintes. Le passé est un test rétrospectif simulé du portefeuille choisi aujourd'hui, pas son historique réel.",
     "carbon_start_offset=None impose toutes les années disponibles ; 0 limite les contraintes à Date 2 et au futur. Ce choix change la date de départ du plafond récursif.",
     "La règle porte sur le plafond précédent : elle ne garantit pas une baisse de 7 % du WACI effectivement atteint si celui-ci était déjà bien inférieur au plafond.",
     "previous_waci désigne la WACI réalisée en année -1. base_waci se rapporte à l'année -years_since_base. Les deux limites sont prises en compte conjointement.",
     "Le périmètre de la variation sur cinq ans est supposé comparable aux scopes 1 et 2. Les deux scopes suivent le même taux ; les CA passé et futur sont des hypothèses.",
-    "Le filtrage repose sur eligible_same_gate, EXCLUDED si présent, et les contrôles de prepare_candidates. FLAGS et les paramètres de controverses/pétrole-gaz ne déclenchent pas ici de filtres supplémentaires ; le screening est délégué aux collègues.",
-    "score_coverage_min et objective sont des paramètres hérités sans effet : le score disponible est esg_score_95, complété par le classement des rendements ; sa couverture par composante n'est pas disponible.",
+    "Le modèle conserve le filtre ESG historique et vérifie les indicateurs d’exclusion du nouveau classeur ainsi que le seuil de 5 % du chiffre d’affaires lié au tabac.",
     "Le turnover vaut la moitié de la somme des écarts absolus de poids entre Date 1 et Date 2, sorties comprises. Les poids Date 1 représentent les positions avant transaction.",
     "La tracking error est l'écart-type échantillonnal annualisé des rendements actifs à poids constants, calculé sur un historique commun à tout le benchmark.",
     "La liquidité borne chaque achat ou vente par le volume quotidien moyen négocié (ADV) multiplié par le taux de participation et le nombre de séances. Une ligne détenue exige un ADV renseigné. Un nouveau titre sans ADV a une capacité d'achat nulle.",
@@ -1979,7 +1864,7 @@ REVIEW_NOTES = [
 ]
 
 
-def annual_waci_table(d, p, panel, scenario='Tendance prolongée'):
+def annual_waci_table(d, p, panel, scenario=DEFAULT_SCENARIO):
     """Rapport annuel à poids constants et plafond du scénario choisi."""
     selected = prepare_carbon_panel(d, p, panel, scenario)
     limits = carbon_limit(d, p, selected, scenario)
@@ -2005,81 +1890,106 @@ def plot_annual_waci(table, output):
     ax.legend()
     return _save_plot(fig, output, 'waci_annuel.png')
 
-# %% Créer le dossier de résultats
-
-if __name__ == '__main__':
-    print("Dossier de résultats :", output_dir.resolve())
-
-
-# Générer et enregistrer les graphiques
-
-if __name__ == '__main__':
-    plot_weights(comparison, output_dir)
-
-if __name__ == '__main__':
-    for dimension in ['sector', 'country', 'region']:
-        plot_exposures(comparison, output_dir, dimension)
-
-if __name__ == '__main__':
-    plot_metrics(metrics, output_dir)
-if __name__ == '__main__':
-    waci_annual = annual_waci_table(result, p, panel)
-if __name__ == '__main__':
-    plot_annual_waci(waci_annual, output_dir)
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='Construit le portefeuille GreenInvestment.')
+    parser.add_argument('--universe', type=Path, default=universe_path, help='Classeur des entreprises.')
+    parser.add_argument('--esg-reference', type=Path, default=reference_path, help='Classement ESG complémentaire.')
+    parser.add_argument('--date1', type=Path, default=date1_path, help='Classeur des poids initiaux.')
+    parser.add_argument('--output-dir', type=Path, default=output_dir, help='Dossier des rapports et des graphiques.')
+    parser.add_argument('--max-turnover', type=float, help='Plafond de turnover depuis Date 1, en décimal.')
+    parser.add_argument('--max-tracking-error', type=float, help='Plafond de tracking error annualisée, en décimal.')
+    parser.add_argument('--returns-history', type=Path, help='CSV avec une colonne date (AAAA-MM-JJ) et une colonne par ID ou ISIN. Rendements décimaux de fréquence régulière dans une même devise.')
+    parser.add_argument('--returns-per-year', type=int, help='Nombre de périodes par an. Par défaut, 252.')
+    parser.add_argument('--adv-file', type=Path, help='CSV avec id (ID ou ISIN) et adv_eur_m (volume quotidien moyen négocié en millions d’euros).')
+    parser.add_argument('--max-adv-participation', type=float, help='Fraction maximale du volume quotidien moyen négocié par séance, en décimal.')
+    parser.add_argument('--liquidity-days', type=int, help='Nombre de séances pour le rééquilibrage. Par défaut, 5.')
+    return parser.parse_args(argv)
 
 
-# Exporter les tableaux dans Excel
+def main(argv=None):
+    args = parse_args(argv)
+    p = PARAMETRES | {
+        key: value for key, value in vars(args).items()
+        if key in PARAMETRES and value is not None
+    }
+    validate_parameters(p)
 
-if __name__ == '__main__':
-    excel_path = output_dir / "GreenInvestment_resultats.xlsx"
+    universe = load_data(args.universe, args.date1, p, esg_path=args.esg_reference)
+    candidates = prepare_candidates(universe, p)
+    panel = extrapolate_company_data(universe)
+    output = args.output_dir.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    candidates.to_csv(output / 'diagnostic_candidats.csv', index=False)
 
-if __name__ == '__main__':
-    with pd.ExcelWriter(excel_path, engine="openpyxl") as writer:
-        panel.to_excel(writer, sheet_name='Projections', index=False)
-        pd.DataFrame(list(solver_info['carbon_limits'].items()), columns=['annee', 'waci_max']).to_excel(writer, sheet_name='Plafonds_WACI', index=False)
-        waci_annual.to_excel(writer, sheet_name='WACI_annuel', index=False)
-        pd.DataFrame([{'parametre': k, 'valeur': json.dumps(v, ensure_ascii=False, default=str)} for k, v in {**p, 'projection': PROJECTION}.items()]).to_excel(writer, sheet_name='Parametres', index=False)
-        pd.DataFrame({'note': REVIEW_NOTES}).to_excel(writer, sheet_name='Notes_methodologiques', index=False)
-        portfolio_date2.to_excel(
-            writer, sheet_name="Portefeuille_Date2", index=False
-        )
-        comparison.to_excel(
-            writer, sheet_name="Comparaison", index=False
-        )
-        metrics.to_excel(
-            writer, sheet_name="Indicateurs"
-        )
-        checks.to_excel(
-            writer, sheet_name="Controles", index=False
-        )
-        candidates.to_excel(
-            writer, sheet_name="Audit_candidats", index=False
-        )
+    result, solver = optimize_portfolio(candidates, p, panel, scenario=DEFAULT_SCENARIO)
+    checks = audit_constraints(result, p, panel, scenario=DEFAULT_SCENARIO)
+    metrics = portfolio_metrics(result, p)
+    comparison = compare_allocations(result, metrics, p)
+    annual_waci = annual_waci_table(result, p, panel, scenario=DEFAULT_SCENARIO)
 
+    holdings = result.loc[result['weight_date2'].gt(1e-7)].sort_values('weight_date2', ascending=False).copy()
+    holdings['weight_pct'] = holdings['weight_date2'] * 100
+    holdings['amount_eur_m'] = holdings['weight_date2'] * p['aum_eur_m']
+    identifiers = ['id'] + [col for col in ('isin', 'yahoo_ticker') if col in holdings]
+    holdings = holdings[identifiers + [
+        'name', 'sector', 'country', 'region', 'weight_pct', 'amount_eur_m',
+        'esg_score_95', 'return_score_5', 'final_score_100', 'core',
+    ]]
 
-if __name__ == "__main__":
-    # Créer le dossier Green_Investment à côté du fichier Python.
-    export_dir = Path(__file__).resolve().parent / "Green_Investment"
+    plot_weights(comparison, output)
+    for dimension in ('sector', 'country', 'region'):
+        plot_exposures(comparison, output, dimension)
+    plot_metrics(metrics, output)
+    plot_annual_waci(annual_waci, output)
+    plot_extrapolated_evolutions(panel, output, scenario=DEFAULT_SCENARIO)
+    available_ids = set(universe['id'])
+    examples = [company for company in ('edf', 'apple', 'orange') if company in available_ids]
+    if examples:
+        plot_extrapolated_evolutions(panel, output, scenario=DEFAULT_SCENARIO, ids=examples)
+
+    parameters = {
+        **p,
+        'universe_file': args.universe.name,
+        'esg_reference': args.esg_reference.name,
+        'date1_file': args.date1.name,
+        'benchmark_raw_weight_pct': float(universe['benchmark_weight_pct'].sum()),
+        'projection': PROJECTION,
+    }
+    if 'return_source' in universe:
+        parameters['return_source'] = universe['return_source'].iat[0]
+    settings = pd.DataFrame([
+        {'parametre': key, 'valeur': json.dumps(value, ensure_ascii=False, default=str)}
+        for key, value in parameters.items()
+    ])
+    limits = pd.DataFrame(solver['carbon_limits'].items(), columns=['annee', 'waci_max'])
+    excel_path = output / 'GreenInvestment_resultats.xlsx'
+    with pd.ExcelWriter(excel_path, engine='openpyxl') as writer:
+        for sheet, frame in {
+            'Projections': panel,
+            'Plafonds_WACI': limits,
+            'WACI_annuel': annual_waci,
+            'Parametres': settings,
+            'Notes_methodologiques': pd.DataFrame({'note': REVIEW_NOTES}),
+            'Portefeuille_Date2': holdings,
+            'Comparaison': comparison,
+            'Indicateurs': metrics,
+            'Controles': checks,
+            'Audit_candidats': candidates,
+        }.items():
+            frame.to_excel(writer, sheet_name=sheet, index=sheet == 'Indicateurs')
+
+    export_dir = output.parent / 'Green_Investment' if output == output_dir else output
     export_dir.mkdir(parents=True, exist_ok=True)
+    metrics.to_excel(export_dir / 'portfolio_metrics.xlsx', sheet_name='Indicateurs', engine='openpyxl')
+    comparison.to_excel(export_dir / 'compare_allocations.xlsx', sheet_name='Comparaison', index=False, engine='openpyxl')
 
-    # Exporter le résultat de portfolio_metrics.
-    metrics.to_excel(
-        export_dir / "portfolio_metrics.xlsx",
-        sheet_name="Indicateurs",
-        index=True,
-        index_label="allocation",
-        engine="openpyxl"
-    )
+    print(f'Univers : {len(universe)} entreprises, {int(candidates.admissible.sum())} admissibles.')
+    print(f'Portefeuille Date 2 : {len(holdings)} positions, {len(checks)} contrôles validés.')
+    if 'return_source' in parameters:
+        print(f'Source des rendements : {parameters["return_source"]}.')
+    print(f'Rapport : {excel_path}')
+    print(metrics.to_string())
 
-    # Exporter le résultat de compare_allocations.
-    comparison.to_excel(
-        export_dir / "compare_allocations.xlsx",
-        sheet_name="Comparaison",
-        index=False,
-        engine="openpyxl"
-    )
-
-    print(f"Fichiers Excel enregistrés dans : {export_dir}")
 
 if __name__ == '__main__':
-    print("Export terminé :", excel_path.resolve())
+    main()

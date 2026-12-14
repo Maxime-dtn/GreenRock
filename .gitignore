@@ -1,4 +1,11 @@
-.venv/ 
+.venv/
 __pycache__/ 
+.pytest_cache/
+.ruff_cache/
 .ipynb_checkpoints/
 .DS_Store
+.env
+.env.*
+!.env.example
+~$*.xlsx
+/outputs/verification_isin/cache_openfigi.json
