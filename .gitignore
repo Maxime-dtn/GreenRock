@@ -9,3 +9,4 @@ __pycache__/
 !.env.example
 ~$*.xlsx
 /outputs/verification_isin/cache_openfigi.json
+/outputs/collecte_historiques/prix_journaliers.csv

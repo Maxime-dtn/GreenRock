@@ -3,3 +3,5 @@ openpyxl
 numpy
 scipy
 matplotlib
+yfinance>=1.8
+certifi
